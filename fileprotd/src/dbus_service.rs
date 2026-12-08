@@ -292,11 +292,8 @@ pub async fn start_dbus_service(
     let pending = Arc::clone(&service.pending);
 
     let connection = connection::Builder::system()
-        .context("failed to connect to system bus")?
         .name(DBUS_BUS_NAME)
-        .context("failed to request bus name")?
         .serve_at(DBUS_OBJECT_PATH, service)
-        .context("failed to serve at object path")?
         .build()
         .await
         .context("failed to build D-Bus connection")?;

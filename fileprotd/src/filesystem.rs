@@ -4,9 +4,10 @@ use fileprot_common::Operation;
 use fuser::{
     AccessFlags, BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle as FuseFileHandle,
     FileType, Filesystem, FopenFlags, Generation, INodeNo, IoctlFlags, LockOwner, OpenAccMode,
-    OpenFlags, PollEvents, PollFlags, PollNotifier, RenameFlags, ReplyAttr, ReplyBmap, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLock,
-    ReplyLseek, ReplyOpen, ReplyPoll, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
+    OpenFlags, Owner, PollEvents, PollFlags, PollNotifier, RenameFlags, ReplyAttr, ReplyBmap,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl,
+    ReplyLock, ReplyLseek, ReplyOpen, ReplyPoll, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    WriteFlags,
 };
 use nix::{
     fcntl::{AtFlags, OFlag, RenameFlags as NixRenameFlags, openat, renameat2},
@@ -336,7 +337,7 @@ impl ProtectedFilesystem {
         // below, so no concurrent lookup can sneak in between.
         let ino = self
             .next_inode
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |curr| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |curr| {
                 curr.checked_add(1)
             })
             .map_err(|_| Errno::EOVERFLOW)?;
@@ -397,7 +398,7 @@ impl ProtectedFilesystem {
     fn alloc_fh(&self, file: File, inode: INodeNo) -> Option<FuseFileHandle> {
         let fh = self
             .next_fh
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .ok()?;
         let handle = OpenFileHandle {
             file,
@@ -425,7 +426,10 @@ impl ProtectedFilesystem {
         operation: Operation,
     ) -> Result<bool, Errno> {
         let pid = req.pid();
-        let uid = req.uid();
+        let Some(uid) = req.uid() else {
+            log::warn!("Cannot determine uid for pid={}: denying access", pid);
+            return Ok(false);
+        };
         // Snapshot the process identity and derive the app name in a single
         // coherent read to minimise the PID-reuse race window. If the
         // process has already exited we deny access rather than prompting with
@@ -590,6 +594,7 @@ impl Filesystem for ProtectedFilesystem {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let rel_path = match self.get_rel_path(ino) {
@@ -871,7 +876,14 @@ impl Filesystem for ProtectedFilesystem {
         reply.ok();
     }
 
-    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let rel_path = match self.get_rel_path(ino) {
             Some(p) => p,
             None => {
@@ -1068,6 +1080,8 @@ impl Filesystem for ProtectedFilesystem {
         mode: u32,
         _umask: u32,
         flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         if let Err(e) = validate_name(name) {
@@ -1228,6 +1242,7 @@ impl Filesystem for ProtectedFilesystem {
         name: &OsStr,
         mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         if let Err(e) = validate_name(name) {
@@ -1359,6 +1374,7 @@ impl Filesystem for ProtectedFilesystem {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         if let Err(e) = validate_name(name) {
@@ -1520,6 +1536,7 @@ impl Filesystem for ProtectedFilesystem {
         _mode: u32,
         _umask: u32,
         _rdev: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         reply.error(Errno::EOPNOTSUPP);
@@ -1531,6 +1548,7 @@ impl Filesystem for ProtectedFilesystem {
         _parent: INodeNo,
         _link_name: &OsStr,
         _target: &Path,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         reply.error(Errno::EOPNOTSUPP);
